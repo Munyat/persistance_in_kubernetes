@@ -1,349 +1,557 @@
-# 📦 Persisting Data in Kubernetes (EKS)
+# Persisting Data in Kubernetes
 
-## 📌 Overview
+## Project Overview
 
-This project demonstrates **data persistence in Kubernetes** using AWS EKS. We explore:
+This project demonstrates how to achieve data persistence in Kubernetes using three different approaches:
 
-- Ephemeral storage (default behavior)
-- Manual AWS EBS volume attachment
-- Volume mounting (overwrites container files)
-- PersistentVolumeClaim (PVC) with dynamic provisioning
-- ConfigMaps for configuration persistence
+1. **Raw EBS Volume** — directly attaching an AWS EBS volume to a pod
+2. **PersistentVolume (PV) and PersistentVolumeClaim (PVC)** — dynamic volume provisioning using StorageClass
+3. **ConfigMap** — persisting configuration files across pod restarts
 
-We also troubleshoot real‑world issues like missing EBS CSI driver permissions and learn how to fix them.
+The project runs on an **Amazon EKS** cluster with the **EBS CSI Driver** installed for volume management.
 
 ---
 
-# 🚀 1. Environment Setup
+## Prerequisites
 
-## 🔧 Install Required Tools
+- AWS CLI configured with appropriate permissions
+- `eksctl` installed
+- `kubectl` installed
+- Docker Hub account (optional)
+
+---
+
+## Project Structure
+
+```
+persistance_in_kubernetes/
+├── README.md
+├── screenshots/          # Evidence screenshots for each step
+└── yaml_files/           # All Kubernetes manifest files
+    ├── nginx-deployment.yaml           # Baseline nginx deployment (no volume)
+    ├── nginx-deployment-ebs.yaml       # Nginx with raw EBS volume attached
+    ├── nginx-deployment-mounted.yaml   # Nginx with EBS volume mounted
+    ├── nginx-deployment-pvc.yaml       # Nginx using PVC for persistence
+    ├── nginx-deployment-plain.yaml     # Plain nginx for ConfigMap demo
+    ├── nginx-deployment-cm.yaml        # Nginx using ConfigMap
+    ├── nginx-pvc.yaml                  # PersistentVolumeClaim manifest
+    └── nginx-configmap.yaml            # ConfigMap with index.html content
+```
+
+---
+
+## Part 0 — EKS Cluster Setup
+
+### Install eksctl
 
 ```bash
-# AWS CLI
-sudo apt update
-sudo apt install awscli -y
+# Linux/WSL
+curl --silent --location \
+  "https://github.com/eksctl-io/eksctl/releases/latest/download/eksctl_$(uname -s)_amd64.tar.gz" \
+  | tar xz -C /tmp
+sudo mv /tmp/eksctl /usr/local/bin
 
-# kubectl
-curl -LO "https://storage.googleapis.com/kubernetes-release/release/$(curl -s https://storage.googleapis.com/kubernetes-release/release/stable.txt)/bin/linux/amd64/kubectl"
+# Verify installation
+eksctl version
+```
+
+### Install kubectl
+
+```bash
+curl -LO "https://dl.k8s.io/release/v1.28.0/bin/linux/amd64/kubectl"
 chmod +x kubectl
 sudo mv kubectl /usr/local/bin/
 
-# eksctl
-curl --silent --location "https://github.com/weaveworks/eksctl/releases/latest/download/eksctl_Linux_amd64.tar.gz" | tar xz -C /tmp
-sudo mv /tmp/eksctl /usr/local/bin
+# Verify installation
+kubectl version --client
 ```
 
-## 🔐 Configure AWS
-
-```bash
-aws configure
-```
-
-## ☁️ Create EKS Cluster
+### Create EKS Cluster
 
 ```bash
 eksctl create cluster \
   --name my-eks-cluster \
   --region us-east-1 \
-  --nodegroup-name standard-workers \
+  --nodegroup-name worker-nodes \
   --node-type t3.medium \
-  --nodes 2
+  --nodes 3 \
+  --nodes-min 1 \
+  --nodes-max 4 \
+  --managed
 ```
 
-![EKS Console](screenshots/aws_eks_console.png)
+> This takes approximately 15-20 minutes to complete.
 
-## 🔗 Connect kubectl
+### Update kubeconfig
 
 ```bash
-aws eks update-kubeconfig --name my-eks-cluster --region us-east-1
+aws eks update-kubeconfig \
+  --name my-eks-cluster \
+  --region us-east-1
+```
+
+### Verify Cluster is Ready
+
+```bash
 kubectl get nodes
 ```
 
-![Nodes Ready](screenshots/Screenshot_1.png)
+![Screenshot 1 - kubectl get nodes showing all nodes Ready](screenshots/Screenshot_1.png)
 
-The EBS CSI driver pods may initially crash due to missing IAM permissions – we'll fix that later.
+### Install EBS CSI Driver
 
-![EBS CSI Pods](screenshots/Screenshot_2.png)
+```bash
+# Install the addon
+aws eks create-addon \
+  --cluster-name my-eks-cluster \
+  --addon-name aws-ebs-csi-driver \
+  --region us-east-1
+
+# Get the node IAM role
+NODE_ROLE=$(aws eks describe-nodegroup \
+  --cluster-name my-eks-cluster \
+  --nodegroup-name worker-nodes \
+  --region us-east-1 \
+  --query 'nodegroup.nodeRole' \
+  --output text | cut -d'/' -f2)
+
+echo $NODE_ROLE
+
+# Attach the required IAM policy
+aws iam attach-role-policy \
+  --role-name $NODE_ROLE \
+  --policy-arn arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy
+```
+
+### Verify EBS CSI Driver is Running
+
+```bash
+kubectl get pods -n kube-system | grep ebs
+```
+
+![Screenshot 2 - EBS CSI driver pods running 6/6](screenshots/Screenshot_2.png)
+
+> You should see `ebs-csi-controller` pods showing `6/6 Running` and `ebs-csi-node` pods showing `3/3 Running`.
 
 ---
 
-# 🧪 2. Part 1 – Nginx Without Volume (Ephemeral)
+## Part 1 — Deploy Nginx Without a Volume (Baseline)
+
+This establishes the baseline — a stateless nginx deployment with no persistent storage.
+
+### Deploy
 
 ```bash
 kubectl apply -f yaml_files/nginx-deployment.yaml
-kubectl get pods -o wide
 ```
 
-![Pods Running](screenshots/Screenshot_3_and_4.png)
+### Verify Pods are Running and Check Logs
 
 ```bash
-kubectl exec -it <pod-name> -- bash
-ls /etc/nginx/conf.d
-cat /etc/nginx/conf.d/default.conf
+# Task 1 - Verify pods are running
+kubectl get pods -o wide
+
+# Task 2 - Check logs
+kubectl logs <pod-name>
 ```
 
-![Nginx Config](screenshots/Screenshot_5_and_6.png)
+![Screenshot 3 and 4 - kubectl get pods and kubectl logs output](screenshots/Screenshot_3_and_4.png)
+
+### Exec into Pod and Check Nginx Config
+
+```bash
+# Task 3 and 4 - Exec in and navigate to nginx config
+kubectl exec -it <pod-name> -- bash
+
+# Inside the pod
+ls /etc/nginx/conf.d
+cat /etc/nginx/conf.d/default.conf
+exit
+```
+
+![Screenshot 5 and 6 - nginx config directory and default.conf content](screenshots/Screenshot_5_and_6.png)
+
+**Key observation:** The nginx configuration and HTML files live inside the container. If the pod is deleted and recreated, all changes are lost.
 
 ---
 
-# 🧪 3. Part 2 – Raw AWS EBS Volume (Manual)
+## Part 2 — Attach Raw EBS Volume
 
-Find a node’s availability zone:
+This demonstrates directly attaching a manually created EBS volume to a pod.
+
+### Find the Node Availability Zone
 
 ```bash
+# Get the node name from the pods output
 kubectl get pods -o wide
-kubectl describe node <node-name> | grep -i "topology.kubernetes.io/zone"
+
+# Check which AZ the node is in
+kubectl describe node <node-name> | grep topology.kubernetes.io/zone
 ```
 
-![Node AZ](screenshots/Screenshot_7.png)
+![Screenshot 7 - Node AZ label output](screenshots/Screenshot_7.png)
 
-Create an EBS volume in that AZ:
+### Create EBS Volume in the Same AZ
 
 ```bash
-aws ec2 create-volume --availability-zone us-east-1a --size 10 --volume-type gp2
+# Replace us-east-1a with your actual AZ from the previous step
+aws ec2 create-volume \
+  --availability-zone us-east-1a \
+  --size 10 \
+  --volume-type gp2 \
+  --tag-specifications 'ResourceType=volume,Tags=[{Key=Name,Value=nginx-ebs-volume}]'
 ```
 
-![EBS CLI](screenshots/Screenshot_8_commandline.png)
-![EBS Console](screenshots/Screenshot_8_aws_ebs_console.png)
+![Screenshot 8 commandline - EBS volume creation output](screenshots/Screenshot_8_commandline.png)
 
-Deploy a deployment that uses this volume (without mount):
+![Screenshot 8 AWS EBS console - Volume showing Available status](screenshots/Screenshot_8_aws_ebs_console.png)
+
+> **Important:** The EBS volume MUST be in the same Availability Zone as the node running the pod. If the AZs do not match, the pod will stay in `ContainerCreating` state indefinitely.
+
+### Deploy Nginx with EBS Volume (No Mount Yet)
+
+Update `yaml_files/nginx-deployment-ebs.yaml` with your Volume ID, then:
 
 ```bash
 kubectl apply -f yaml_files/nginx-deployment-ebs.yaml
 kubectl get pods -o wide
 ```
 
-![EBS Pod](screenshots/Screenshot_9.png)
+![Screenshot 9 - EBS pod running](screenshots/Screenshot_9.png)
 
 ```bash
-kubectl describe pod <pod-name>
+# Describe both pod and deployment to see volume attached
+kubectl describe pod <ebs-pod-name>
 kubectl describe deployment nginx-deployment-ebs
 ```
 
-![Describe Pod](screenshots/Screenshot_10.png)
-![Describe Deployment](screenshots/Screenshot_11.png)
+![Screenshot 10 and 11 - describe pod and deployment showing volume section](screenshots/Screenshot_10.png)
+
+![Screenshot 11 - describe deployment showing volume config](screenshots/Screenshot_11.png)
+
+> **Note:** At this point the volume is **attached** to the pod but NOT **mounted** inside the container. The nginx HTML directory is still ephemeral.
 
 ---
 
-# 🧪 4. Part 3 – Volume Mount (Breaking Nginx)
+## Part 3 — Add volumeMount (Demonstrate the 403/404 Problem)
 
-Now we mount the volume to `/usr/share/nginx/html`, which erases the original Nginx welcome page.
+This step mounts the EBS volume onto the nginx HTML directory to demonstrate a key problem with raw EBS volumes.
+
+### Delete the Previous EBS Deployment First
+
+```bash
+# EBS volumes support ReadWriteOnce - only one pod can use it at a time
+kubectl delete deployment nginx-deployment-ebs
+```
+
+### Deploy with volumeMount
 
 ```bash
 kubectl apply -f yaml_files/nginx-deployment-mounted.yaml
 kubectl get pods -o wide
 ```
 
-![Mounted Pod](screenshots/Screenshot_12.png)
+![Screenshot 12 - Mounted pod running](screenshots/Screenshot_12.png)
 
-Port‑forward and access the page:
+### Port-Forward and Show the Error
 
 ```bash
-kubectl port-forward pod/<pod-name> 8080:80
+kubectl port-forward pod/<mounted-pod-name> 8080:80
 ```
 
-![403 Error](screenshots/Screenshot_13.png)
+Open browser at `http://localhost:8080`
+
+![Screenshot 13 - Browser showing 403/404 error](screenshots/Screenshot_13.png)
+
+> **Why the 403/404 error?**
+> Mounting an empty EBS volume onto `/usr/share/nginx/` **wipes all existing files** in that directory, including `index.html`. This is expected behavior and demonstrates a key limitation of raw EBS volumes — you must pre-populate them with data before mounting, otherwise the existing content is erased.
+
+### Clean Up Before Next Step
+
+```bash
+kubectl delete deployment nginx-deployment-mounted
+```
 
 ---
 
-# 🧪 5. Part 4 – PersistentVolumeClaim (PVC) with Dynamic Provisioning
+## Part 4 — PVC Approach (Dynamic Provisioning)
 
-## 🔧 Fix EBS CSI Driver (if needed)
+This is the recommended approach. Kubernetes automatically creates and manages the EBS volume through a StorageClass — no manual AWS console steps required.
 
-On a fresh EKS cluster, the EBS CSI driver may not have IAM permissions, causing controller pods to crash.
-
-```bash
-# Create IAM service account with required permissions
-eksctl create iamserviceaccount \
-  --name ebs-csi-controller-sa \
-  --namespace kube-system \
-  --cluster my-eks-cluster \
-  --attach-policy-arn arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy \
-  --approve \
-  --override-existing-serviceaccounts
-
-# (Re)install the add-on
-eksctl create addon --cluster my-eks-cluster --name aws-ebs-csi-driver
-```
-
-After a few minutes, check the controller pods:
+### Check Available StorageClass
 
 ```bash
-kubectl get pods -n kube-system | grep ebs-csi
+kubectl get storageclass
+kubectl describe storageclass gp2
 ```
 
-All should be `Running`.
+![Screenshot 14 - kubectl get storageclass showing gp2 default](screenshots/Screenshot_14.png)
 
-## ✅ Create a PVC
+![Screenshot 15 - kubectl describe storageclass showing WaitForFirstConsumer](screenshots/Screenshot_15.png)
+
+> **WaitForFirstConsumer** means Kubernetes waits until a pod actually needs the volume before creating the EBS volume in AWS. This automatically ensures the volume is created in the same AZ as the pod — solving the manual AZ matching problem from Part 2.
+
+### Create the PVC
 
 ```bash
 kubectl apply -f yaml_files/nginx-pvc.yaml
 kubectl get pvc
+```
+
+![Screenshot 16 - kubectl get pvc showing Pending](screenshots/Screenshot_17.png)
+
+```bash
 kubectl describe pvc nginx-volume-claim
 ```
 
-![PVC Pending](screenshots/Screenshot_17.png)
-![No PV Yet](screenshots/Screenshot_18.png)
+![Screenshot 17 - kubectl describe pvc showing WaitForFirstConsumer message](screenshots/Screenshot_18.png)
 
-## 🔗 Create a Deployment that uses the PVC
+> The PVC is in `Pending` state because no pod has claimed it yet. This is normal and expected.
+
+### Deploy Nginx Using the PVC
 
 ```bash
 kubectl apply -f yaml_files/nginx-deployment-pvc.yaml
-kubectl get pods -o wide
+kubectl get pods -o wide -w
 ```
 
-![PVC Pod](screenshots/Screenshot_19.png)
+![Screenshot 18 - Pod running with PVC](screenshots/Screenshot_19.png)
 
-Check the PVC and PV status:
+### Verify PVC is Bound and PV was Dynamically Created
 
 ```bash
 kubectl get pvc
 kubectl get pv
 ```
 
-![PVC Bound + PV Created](screenshots/Screenshot_21_and_22.png)
+![Screenshot 19, 20, 21 and 22 - PVC Bound and PV dynamically created](screenshots/Screenshot_21_and_22.png)
 
-Now test the volume (403):
+> **Key difference from raw EBS:** You never touched the AWS console, never created a volume manually, and never copied a Volume ID. Kubernetes handled everything automatically through the StorageClass. The EBS volume was also created in the correct AZ automatically.
+
+### Verify in AWS Console
+
+Go to EC2 → Elastic Block Store → Volumes in the AWS console. You will see a new volume was automatically created.
+
+![EKS Console showing dynamically provisioned volume](screenshots/aws_eks_console.png)
+
+### Clean Up
 
 ```bash
-POD=$(kubectl get pods -l tier=frontend -o jsonpath='{.items[0].metadata.name}')
-kubectl exec -it $POD -- rm /usr/share/nginx/html/index.html
-kubectl port-forward pod/$POD 8080:80
+kubectl delete deployment nginx-deployment-pvc
+kubectl delete pvc nginx-volume-claim
 ```
-
-The browser shows **403 Forbidden** – the volume is mounted and writable.
 
 ---
 
-# 🧪 6. Part 5 – ConfigMap (Configuration Persistence)
+## Part 5 — ConfigMap Approach
 
-First, deploy a plain Nginx deployment (without volume) to see the default page:
+ConfigMaps are used to persist **configuration files**, not application data. The key advantage is that changes to a ConfigMap propagate to running pods automatically without restarting.
+
+### Deploy Plain Nginx and Verify Default Page
 
 ```bash
 kubectl apply -f yaml_files/nginx-deployment-plain.yaml
+kubectl get pods
 kubectl port-forward deployment/nginx-deployment 8080:80
 ```
 
-![Default Nginx](screenshots/Screenshot_23.png)
-![Command Line](screenshots/Screenshot_23_commandline.png)
+![Screenshot 23 - Browser showing default Welcome to nginx page](screenshots/Screenshot_23.png)
 
-Create a ConfigMap containing an `index.html` file:
+### Get the Default index.html Content
+
+```bash
+kubectl exec -it <pod-name> -- bash
+cat /usr/share/nginx/html/index.html
+exit
+```
+
+![Screenshot 23 commandline - cat index.html inside pod](screenshots/Screenshot_23_commandline.png)
+
+### Create the ConfigMap
 
 ```bash
 kubectl apply -f yaml_files/nginx-configmap.yaml
 kubectl get cm
 ```
 
-![ConfigMap Created](screenshots/Screenshot_25.png)
+![Screenshot 25 - kubectl get cm showing website-index-file](screenshots/Screenshot_25.png)
 
-Update the deployment to use the ConfigMap as a volume:
+### Deploy Nginx Using the ConfigMap
 
 ```bash
 kubectl apply -f yaml_files/nginx-deployment-cm.yaml
+kubectl get pods
 ```
 
-Now exec into the pod and see that `index.html` is a symlink to the ConfigMap data:
+### Verify the Symlink Inside the Pod
 
 ```bash
-kubectl exec -it <pod-name> -- ls -ltr /usr/share/nginx/html
+kubectl exec -it <new-pod-name> -- bash
+ls -ltr /usr/share/nginx/html
+exit
 ```
 
-![Symlink](screenshots/Screenshot_26.png)
+![Screenshot 26 - ls -ltr showing index.html symlink to ..data/index.html](screenshots/Screenshot_26.png)
 
-Edit the ConfigMap to change the HTML content:
+> The `index.html -> ..data/index.html` symlink is how Kubernetes enables live updates to ConfigMap-mounted files without restarting the pod. When the ConfigMap is updated, Kubernetes swaps the symlink target automatically.
+
+### Update the ConfigMap (Live Update)
 
 ```bash
 kubectl edit cm website-index-file
 ```
 
-![Edit Command](screenshots/Screenshot_27_kubectl_edit_command_line_commands.png)
+This opens vim. Change the HTML content to the STEGHUB.COM version:
 
-After a short delay, the page updates automatically (no pod restart needed):
+- Update `<title>` to `Welcome to STEGHUB.COM!`
+- Update `<h1>` to `Welcome to STEGHUB.COM!`
+- Update body text
 
-![Updated Page](screenshots/Screenshot_27_web_inde.html.png)
+Save with `:wq`
 
-If you wish to restart the deployment (e.g., to force an immediate update):
+![Screenshot 27 kubectl edit - configmap edit command output](screenshots/Screenshot_27_kubectl_edit_command_line_commands.png)
+
+![Screenshot 27 web - Updated index.html content in configmap](screenshots/Screenshot_27_web_inde.html.png)
+
+### Verify Page Updates Without Restarting
+
+Wait 30 seconds, then:
+
+```bash
+kubectl port-forward deployment/nginx-deployment 8080:80
+```
+
+![Screenshot 28 - Browser showing STEGHUB.COM page without pod restart](screenshots/Screenshot_28.png)
+
+> **This is the power of ConfigMap** — the file inside the container was updated automatically without restarting the pod.
+
+### Restart the Deployment and Verify Changes Persist
 
 ```bash
 kubectl rollout restart deploy nginx-deployment
+kubectl get pods -w
+
+# Wait until new pod is Running, then port-forward
+kubectl port-forward deployment/nginx-deployment 8080:80
 ```
 
-![After Restart](screenshots/Screenshot_28.png)
-![Page After Restart](screenshots/Screenshot_29_browser.png)
+![Screenshot 29 - Browser showing STEGHUB.COM page still showing after restart](screenshots/Screenshot_29_browser.png)
+
+> Changes persist across pod restarts because the content lives in the ConfigMap object in Kubernetes, not inside the container filesystem.
 
 ---
 
-# 🧠 7. Key Learnings
-
-| Concept | Takeaway |
-|--------|----------|
-| **Ephemeral storage** | Container files are lost when the pod is recreated. |
-| **Volume mount** | Mounting an empty volume overwrites existing directory content (leads to 403 if it's the web root). |
-| **Manual EBS** | Requires manual AZ matching and volume ID, error‑prone. |
-| **PVC + StorageClass** | `WaitForFirstConsumer` ensures volume is created in the pod’s AZ; dynamic provisioning eliminates manual steps. |
-| **EBS CSI Driver** | Must have IAM permissions (via service account) to call AWS APIs. |
-| **ConfigMap** | Allows live configuration updates without rebuilding images; mounted files are read‑only and update automatically. |
-| **Cleanup** | Deleting Kubernetes objects does not always delete underlying cloud resources (EBS volumes). Always verify. |
-
----
-
-# 🧹 8. Cleanup (Important)
-
-## 🔹 Delete Kubernetes Resources
+## Clean Up
 
 ```bash
+# Delete all Kubernetes resources
 kubectl delete deployment --all
 kubectl delete pvc --all
 kubectl delete pv --all
+kubectl delete configmap website-index-file
 kubectl delete svc --all
-kubectl delete cm --all
-```
 
-> **Note**: PVC deletion may trigger PV deletion (reclaim policy `Delete`).
+# Verify everything is deleted
+kubectl get all
+kubectl get pvc
+kubectl get pv
 
-## 🔹 Delete EKS Cluster
+# Delete leftover EBS volumes
+aws ec2 describe-volumes \
+  --filters "Name=status,Values=available" \
+  --query 'Volumes[*].{ID:VolumeId,Name:Tags[?Key==`Name`].Value|[0]}' \
+  --output table
 
-```bash
-eksctl delete cluster --name my-eks-cluster --region us-east-1
-```
-
-This removes worker nodes, control plane, and associated networking (takes 10–15 minutes).
-
-## 🔹 Delete Leftover EBS Volumes
-
-Manually created volumes are **not** deleted automatically.
-
-```bash
-# List volumes
-aws ec2 describe-volumes --filters "Name=status,Values=available" --query 'Volumes[*].VolumeId' --output text
-
-# Delete each
+# Delete each volume (replace with your actual volume ID)
 aws ec2 delete-volume --volume-id <volume-id>
+
+# Delete the EKS cluster (takes 10-15 minutes)
+eksctl delete cluster --name my-eks-cluster --region us-east-1 --wait
+
+# Verify cluster is deleted
+aws eks list-clusters --region us-east-1
 ```
 
-## 🔹 Verify Cleanup
+---
+
+## Key Concepts Learned
+
+| Concept                   | Description                                                                        |
+| ------------------------- | ---------------------------------------------------------------------------------- |
+| **Ephemeral Storage**     | Data inside a container is lost when the pod is deleted                            |
+| **Raw EBS Volume**        | Manual approach — must create volume in same AZ as node, hardcode Volume ID        |
+| **PersistentVolumeClaim** | Kubernetes-managed storage — automatically creates EBS volume in correct AZ        |
+| **StorageClass**          | Defines how PVs are dynamically provisioned (gp2 = AWS EBS SSD)                    |
+| **WaitForFirstConsumer**  | PV is only created when a pod actually needs it, ensuring correct AZ placement     |
+| **ConfigMap**             | Stores configuration files in Kubernetes — mounted as files, supports live updates |
+| **volumeMount**           | Tells Kubernetes WHERE inside the container to mount the volume                    |
+| **ReadWriteOnce**         | EBS volumes can only be attached to one node at a time                             |
+
+---
+
+## Comparison of Approaches
+
+| Approach               | Use Case                       | Pros                                 | Cons                                          |
+| ---------------------- | ------------------------------ | ------------------------------------ | --------------------------------------------- |
+| **Raw EBS**            | Learning only                  | Simple to understand                 | Manual, hardcoded Volume ID, AZ mismatch risk |
+| **PVC + StorageClass** | Application data, databases    | Automatic, AZ-aware, no manual steps | Volume locked to one AZ                       |
+| **ConfigMap**          | Config files, HTML, nginx.conf | Live updates, no storage cost        | Not for large data or secrets                 |
+
+---
+
+## Troubleshooting
+
+### Pod stuck in ContainerCreating
 
 ```bash
-aws eks list-clusters --region us-east-1
-aws ec2 describe-volumes --filters "Name=status,Values=available" --query 'Volumes[*].VolumeId' --output text
+kubectl describe pod <pod-name>
+# Look at Events section at the bottom
 ```
 
+Common causes:
+
+- **FailedAttachVolume** → EBS volume is in a different AZ than the node
+- **Multi-Attach error** → Volume already attached to another pod (EBS is ReadWriteOnce)
+- **CSI driver not running** → Check `kubectl get pods -n kube-system | grep ebs`
+
+### EBS CSI Controller CrashLoopBackOff
+
+```bash
+kubectl logs -n kube-system <ebs-csi-controller-pod> -c csi-provisioner
+```
+
+Almost always an IAM permissions issue. Fix:
+
+```bash
+aws iam attach-role-policy \
+  --role-name <node-role-name> \
+  --policy-arn arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy
+```
+
+### PVC stuck in Pending
+
+```bash
+kubectl describe pvc <pvc-name>
+```
+
+- `WaitForFirstConsumer` → Normal, apply the deployment to trigger PV creation
+- `no persistent volumes available` → StorageClass not configured correctly
+
+### ConfigMap changes not reflecting in browser
+
+- Wait 30-60 seconds — Kubernetes syncs ConfigMap changes periodically
+- Force it: `kubectl rollout restart deploy nginx-deployment`
+
 ---
 
-# 🎯 Conclusion
+## References
 
-This project demonstrated how Kubernetes separates:
-
-- **Compute** (Pods)
-- **Storage** (Volumes / PVC)
-- **Configuration** (ConfigMap)
-
-By understanding these abstractions and the underlying AWS integration (EBS CSI driver), you can build **scalable, stateful applications** on Kubernetes.
+- [Kubernetes Volumes Documentation](https://kubernetes.io/docs/concepts/storage/volumes/)
+- [Persistent Volumes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/)
+- [ConfigMaps](https://kubernetes.io/docs/concepts/configuration/configmap/)
+- [EKS EBS CSI Driver](https://docs.aws.amazon.com/eks/latest/userguide/ebs-csi.html)
+- [AWS EBS Volume Types](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ebs-volume-types.html)
 
 ---
 
-# 👤 Author
-
-**Brian Cheruiyot**  
-DevOps/Cloud Engineering Student  
-[GitHub](https://github.com/brianmunyat)
+_This project is part of the DevOps/Cloud Engineering curriculum at StegHub._
